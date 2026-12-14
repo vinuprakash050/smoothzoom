@@ -91,6 +91,13 @@ class MainActivity : Activity() {
     ) {
         /** Zoom level (relative to the main camera) at which this lens shows its full frame. */
         @Volatile var base = 1f
+
+        // Exposure compensation and stabilization capabilities (filled in by readLens).
+        @Volatile var evMin = 0
+        @Volatile var evMax = 0
+        @Volatile var evStep = 0f
+        @Volatile var hasOis = false
+        @Volatile var hasEis = false
     }
 
     companion object {
@@ -99,6 +106,8 @@ class MainActivity : Activity() {
         private const val SWITCH_UP = 1.0f      // ultrawide -> main at/above this
         private const val PREFS = "smoothzoom"
         private const val KEY_UW_BASE = "uw_base"
+        private const val KEY_EV = "ev_stops"
+        private const val KEY_STAB = "stab_on"
         private const val ENC_W = 1920
         private const val ENC_H = 1080
         private const val FADE_MS = 260L
@@ -118,6 +127,12 @@ class MainActivity : Activity() {
     private lateinit var photoTab: TextView
     private lateinit var videoTab: TextView
     private var uwChip: TextView? = null
+    private lateinit var evLabel: TextView
+    private lateinit var stabLabel: TextView
+
+    // Brightness / stabilization settings (shared with the camera thread)
+    @Volatile private var evStops = 0f
+    @Volatile private var stabOn = false
 
     // Lenses
     private var mainLens: Lens? = null
@@ -255,12 +270,23 @@ class MainActivity : Activity() {
         val fps = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?.firstOrNull { it.lower == 30 && it.upper == 30 }
 
+        val evRange = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        val evStepVal = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
+        val oisModes = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
+        val eisModes = c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
+
         return Lens(
             id, equiv, active, maxD, orient, prev, vid, jpeg,
             afModes.contains(CameraCharacteristics.CONTROL_AF_MODE_CONTINUOUS_PICTURE),
             afModes.contains(CameraCharacteristics.CONTROL_AF_MODE_CONTINUOUS_VIDEO),
             fps, zr,
-        )
+        ).also { l ->
+            l.evMin = evRange?.lower ?: 0
+            l.evMax = evRange?.upper ?: 0
+            l.evStep = evStepVal
+            l.hasOis = oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            l.hasEis = eisModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+        }
     }
 
     private fun pickSize(sizes: Array<Size>?, maxW: Int, rw: Int, rh: Int): Size? {
@@ -353,6 +379,27 @@ class MainActivity : Activity() {
         }
         zoomLabel = TextView(this).apply { textSize = 15f; setTextColor(0xFFFFD54F.toInt()) }
         bottom.addView(zoomLabel)
+
+        // Brightness (EV) and stabilization controls
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        evStops = prefs.getFloat(KEY_EV, 0f)
+        stabOn = prefs.getBoolean(KEY_STAB, false)
+        val extrasRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        fun extraBtn(label: String, onClick: () -> Unit) = TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(dpi(12f), dpi(6f), dpi(12f), dpi(6f))
+            setOnClickListener { onClick() }
+        }
+        extrasRow.addView(extraBtn("EV  −") { nudgeEv(-0.5f) })
+        evLabel = TextView(this).apply { textSize = 13f; setTextColor(0xFFFFD54F.toInt()) }
+        extrasRow.addView(evLabel)
+        extrasRow.addView(extraBtn("+") { nudgeEv(0.5f) })
+        stabLabel = extraBtn("") { toggleStab() }
+        extrasRow.addView(stabLabel)
+        bottom.addView(extrasRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dpi(6f) })
+        updateExtrasUi()
 
         val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         fun chip(label: String, target: () -> Float) = TextView(this).apply {
@@ -449,6 +496,26 @@ class MainActivity : Activity() {
             else -> circle(Color.WHITE, dpi(4f), 0xFF888888.toInt())
         }
         recLabel.visibility = if (recording) View.VISIBLE else View.GONE
+    }
+
+    private fun updateExtrasUi() {
+        evLabel.text = String.format(Locale.US, " EV %+.1f ", evStops)
+        stabLabel.text = if (stabOn) "STAB ON" else "STAB OFF"
+        stabLabel.setTextColor(if (stabOn) 0xFF69F0AE.toInt() else Color.WHITE)
+    }
+
+    private fun nudgeEv(delta: Float) {
+        evStops = (evStops + delta).coerceIn(-3f, 3f)
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putFloat(KEY_EV, evStops).apply()
+        updateExtrasUi()
+        cam?.post { camApplyExtras() }
+    }
+
+    private fun toggleStab() {
+        stabOn = !stabOn
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_STAB, stabOn).apply()
+        updateExtrasUi()
+        cam?.post { camApplyExtras() }
     }
 
     private fun nudgeUwBase(delta: Float) {
@@ -606,6 +673,41 @@ class MainActivity : Activity() {
         openLens(want)
     }
 
+    /** Exposure compensation and stabilization. Runs on the camera thread when building requests. */
+    private fun applyExtras(b: CaptureRequest.Builder, lens: Lens, video: Boolean) {
+        if (lens.evStep > 0f && lens.evMax > lens.evMin) {
+            val idx = Math.round(evStops / lens.evStep).coerceIn(lens.evMin, lens.evMax)
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, idx)
+        }
+        if (lens.hasOis) {
+            b.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                if (stabOn) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF,
+            )
+        }
+        // Electronic stabilization crops the picture, so only use it for video.
+        if (lens.hasEis && video) {
+            b.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                if (stabOn) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+            )
+        }
+    }
+
+    private fun camApplyExtras() {
+        val lens = currentLens ?: return
+        val b = previewBuilder ?: return
+        val s = session ?: return
+        applyExtras(b, lens, sessionIsVideo)
+        try {
+            s.setRepeatingRequest(b.build(), previewCallback, cam)
+        } catch (e: Exception) {
+            Log.w(TAG, "apply extras failed", e)
+        }
+    }
+
     private fun applyZoom(b: CaptureRequest.Builder, lens: Lens, z: Float) {
         if (nativeMode && Build.VERSION.SDK_INT >= 30) {
             b.set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
@@ -705,6 +807,7 @@ class MainActivity : Activity() {
                             b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                     }
                     if (video) lens.fps30?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                    applyExtras(b, lens, video)
                     previewBuilder = b
                     framesAfterSwitch = 0
                     applyZoom(b, lens, latestZoom)
@@ -770,6 +873,7 @@ class MainActivity : Activity() {
             }
             b.set(CaptureRequest.JPEG_ORIENTATION, lens.sensorOrientation)
             b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+            applyExtras(b, lens, false)
             applyZoom(b, lens, latestZoom)
             s.capture(b.build(), null, cam)
         } catch (e: Exception) {
