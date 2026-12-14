@@ -108,6 +108,7 @@ class MainActivity : Activity() {
         private const val KEY_UW_BASE = "uw_base"
         private const val KEY_EV = "ev_stops"
         private const val KEY_STAB = "stab_on"
+        private const val KEY_FAST = "fast_switch"
         private const val ENC_W = 1920
         private const val ENC_H = 1080
         private const val FADE_MS = 260L
@@ -133,6 +134,25 @@ class MainActivity : Activity() {
     // Brightness / stabilization settings (shared with the camera thread)
     @Volatile private var evStops = 0f
     @Volatile private var stabOn = false
+
+    // Lens-switch speed: FAST waits for fewer settled frames and fades quicker (more risk of a
+    // brightness pop); SMOOTH waits a little longer and fades slower.
+    @Volatile private var fastSwitch = true
+    private lateinit var speedLabel: TextView
+    private val minSettleFrames: Int get() = if (fastSwitch) 1 else 2
+    private val maxSettleFrames: Int get() = if (fastSwitch) 3 else 5
+    private val fadeNow: Long get() = if (fastSwitch) 140L else 220L
+
+    // Switch timing (for the on-screen "last switch" readout)
+    @Volatile private var lastSwitchInfo = ""
+    private var tSwitchStart = 0L
+    private var tOpened = 0L
+    private var tConfigured = 0L
+    private var tFirstFrame = 0L
+
+    // Camera IDs the phone allows to be open at the same time (Android 11+)
+    private var concurrentSets: Set<Set<String>> = emptySet()
+    private var concurrentErr: String? = null
 
     // Lenses
     private var mainLens: Lens? = null
@@ -179,6 +199,14 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         discoverLenses()
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                concurrentSets = manager.concurrentCameraIds
+                Log.i(TAG, "concurrent camera ids: $concurrentSets")
+            } catch (e: Exception) {
+                concurrentErr = e.message ?: e.javaClass.simpleName
+            }
+        }
         buildUi()
         setZoom(1f)
         updateInfo()
@@ -384,6 +412,7 @@ class MainActivity : Activity() {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         evStops = prefs.getFloat(KEY_EV, 0f)
         stabOn = prefs.getBoolean(KEY_STAB, false)
+        fastSwitch = prefs.getBoolean(KEY_FAST, true)
         val extrasRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         fun extraBtn(label: String, onClick: () -> Unit) = TextView(this).apply {
             text = label
@@ -399,6 +428,8 @@ class MainActivity : Activity() {
         stabLabel = extraBtn("") { toggleStab() }
         extrasRow.addView(stabLabel)
         bottom.addView(extrasRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dpi(6f) })
+        speedLabel = extraBtn("") { toggleSpeed() }
+        bottom.addView(speedLabel, LinearLayout.LayoutParams(-2, -2))
         updateExtrasUi()
 
         val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -465,6 +496,20 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun concurrentLine(): String {
+        if (Build.VERSION.SDK_INT < 30) return "Concurrent cameras: needs Android 11+"
+        concurrentErr?.let { return "Concurrent cameras: error $it" }
+        if (concurrentSets.isEmpty()) return "Concurrent cameras: none listed"
+        val list = concurrentSets.joinToString(" ") { set -> "{" + set.sorted().joinToString(",") + "}" }
+        val m = mainLens
+        val u = uwLens
+        val both = if (m != null && u != null) {
+            if (concurrentSets.any { it.contains(m.id) && it.contains(u.id) }) "  -> both rear lenses: YES"
+            else "  -> both rear lenses: NO"
+        } else ""
+        return "Concurrent cameras: $list$both"
+    }
+
     private fun updateInfo() {
         val m = mainLens
         infoLabel.text = when {
@@ -475,9 +520,11 @@ class MainActivity : Activity() {
             else -> {
                 val u = uwLens!!
                 "Main: id ${m.id} · ${m.equivFocal.toInt()}mm   UW: id ${u.id} · ${u.equivFocal.toInt()}mm\n" +
-                    "Crossfade mode · UW = ${String.format(Locale.US, "%.2f", u.base)}x  (tap to calibrate)"
+                    "Crossfade mode · UW = ${String.format(Locale.US, "%.2f", u.base)}x  (tap to calibrate)" +
+                    (if (lastSwitchInfo.isEmpty()) "" else "\n$lastSwitchInfo")
             }
         }
+        infoLabel.append("\n" + concurrentLine())
     }
 
     private fun updateModeUi() {
@@ -502,6 +549,13 @@ class MainActivity : Activity() {
         evLabel.text = String.format(Locale.US, " EV %+.1f ", evStops)
         stabLabel.text = if (stabOn) "STAB ON" else "STAB OFF"
         stabLabel.setTextColor(if (stabOn) 0xFF69F0AE.toInt() else Color.WHITE)
+        speedLabel.text = if (fastSwitch) "SWITCH: FAST" else "SWITCH: SMOOTH"
+    }
+
+    private fun toggleSpeed() {
+        fastSwitch = !fastSwitch
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_FAST, fastSwitch).apply()
+        updateExtrasUi()
     }
 
     private fun nudgeEv(delta: Float) {
@@ -658,6 +712,7 @@ class MainActivity : Activity() {
 
     private fun startSwitch(want: Lens) {
         switching = true
+        tSwitchStart = SystemClock.elapsedRealtime()
         renderer?.freeze(aspectFor(want))
         closeCameraInternal()
         openLens(want)
@@ -668,6 +723,7 @@ class MainActivity : Activity() {
         val lens = currentLens ?: return
         val want = chooseLens(latestZoom, lens)
         switching = true
+        tSwitchStart = SystemClock.elapsedRealtime()
         renderer?.freeze(aspectFor(want))
         closeCameraInternal()
         openLens(want)
@@ -740,6 +796,7 @@ class MainActivity : Activity() {
             manager.openCamera(lens.id, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {
                     if (gen != generation) { d.close(); return }
+                    tOpened = SystemClock.elapsedRealtime()
                     device = d
                     createSession(d, lens, gen)
                 }
@@ -794,6 +851,7 @@ class MainActivity : Activity() {
             d.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     if (gen != generation) { s.close(); return }
+                    tConfigured = SystemClock.elapsedRealtime()
                     session = s
                     sessionIsVideo = video
                     val b = d.createCaptureRequest(
@@ -835,6 +893,7 @@ class MainActivity : Activity() {
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
             if (!switching || s !== session) return
             framesAfterSwitch++
+            if (framesAfterSwitch == 1) tFirstFrame = SystemClock.elapsedRealtime()
             val ae = result.get(CaptureResult.CONTROL_AE_STATE)
             val settled = ae == null ||
                 ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
@@ -842,9 +901,14 @@ class MainActivity : Activity() {
                 ae == CaptureResult.CONTROL_AE_STATE_LOCKED
             // A couple of frames with settled exposure (or a short cap) so the crossfade doesn't
             // reveal a dark/bright flash. The fade itself hides any remaining small AE drift.
-            if ((framesAfterSwitch >= 2 && settled) || framesAfterSwitch >= 8) {
+            if ((framesAfterSwitch >= minSettleFrames && settled) || framesAfterSwitch >= maxSettleFrames) {
                 switching = false
-                renderer?.fadeOut(FADE_MS)
+                val done = SystemClock.elapsedRealtime()
+                lastSwitchInfo = "Last switch ${done - tSwitchStart} ms  (open ${tOpened - tSwitchStart}" +
+                    " · config ${tConfigured - tOpened} · 1st frame ${tFirstFrame - tConfigured}" +
+                    " · settle ${done - tFirstFrame})"
+                ui.post { updateInfo() }
+                renderer?.fadeOut(fadeNow)
                 camApplyZoom() // zoom may have moved on (or back) while we were switching
             }
         }
